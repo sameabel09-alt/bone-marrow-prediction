@@ -1,166 +1,145 @@
 """
-data_processing.py
-Core data loading, cleaning, and preprocessing pipeline.
-Bone Marrow Transplant — Pediatric Patients
+src/data_processing.py
+Pipeline de prétraitement — Greffe de moelle osseuse pédiatrique
 """
 
 import pandas as pd
 import numpy as np
-from imblearn.over_sampling import SMOTE
-from sklearn.model_selection import train_test_split
-from sklearn.preprocessing import StandardScaler, LabelEncoder
-import joblib
-import os
+from pathlib import Path
+from sklearn.impute import SimpleImputer
+from sklearn.preprocessing import LabelEncoder
 
-
-# Target column name in the bone marrow dataset
 TARGET_COL = "survival_status"
 
+# Valeur sentinelle = événement non observé (censuré)
+SENTINEL_VALUE = 1_000_000
+CENSORED_COLS = ["ANCrecovery", "PLTrecovery", "time_to_aGvHD_III_IV", "survival_time"]
 
-def load_data(path: str) -> pd.DataFrame:
-    """Load CSV dataset from given path."""
+# Chemin par défaut vers les données (relatif à la racine du projet)
+ROOT_DIR = Path(__file__).resolve().parent.parent
+DEFAULT_DATA_PATH = ROOT_DIR / "data" / "bone_marrow.csv"
+
+
+def load_data(path=None) -> pd.DataFrame:
+    """
+    Charge le dataset CSV.
+    Remplace automatiquement les valeurs sentinelles (1000000)
+    par NaN dans les colonnes temporelles censurées.
+    """
+    if path is None:
+        path = DEFAULT_DATA_PATH
     df = pd.read_csv(path)
-    print(f"✅ Data loaded: {df.shape[0]} rows, {df.shape[1]} columns")
-    return df
-
-
-def check_missing_values(df: pd.DataFrame) -> pd.Series:
-    """Return count of missing values per column."""
-    missing = df.isnull().sum()
-    total = missing.sum()
-    if total > 0:
-        print(f"⚠️  Missing values found: {total} total")
-        print(missing[missing > 0])
-    else:
-        print("✅ No missing values found.")
-    return missing
-
-
-def handle_missing_values(df: pd.DataFrame) -> pd.DataFrame:
-    """
-    Fill missing values:
-    - Numeric columns  → median (robust to outliers)
-    - Categorical/object columns → mode
-    """
-    for col in df.columns:
-        if df[col].isnull().sum() > 0:
-            if df[col].dtype in [np.float64, np.float32, np.int64, np.int32]:
-                df[col] = df[col].fillna(df[col].median())
-            else:
-                df[col] = df[col].fillna(df[col].mode()[0])
-    print("✅ Missing values handled.")
-    return df
-
-
-def encode_categoricals(df: pd.DataFrame) -> pd.DataFrame:
-    """Label-encode all object/categorical columns."""
-    le = LabelEncoder()
-    for col in df.select_dtypes(include=["object", "category"]).columns:
-        df[col] = le.fit_transform(df[col].astype(str))
-    print("✅ Categorical columns encoded.")
+    df.columns = [c.strip() for c in df.columns]
+    for col in CENSORED_COLS:
+        if col in df.columns:
+            df[col] = df[col].replace(SENTINEL_VALUE, np.nan)
     return df
 
 
 def optimize_memory(df: pd.DataFrame) -> pd.DataFrame:
     """
-    Optimize DataFrame memory usage by downcasting numeric types.
-    float64 -> float32  |  int64 -> int32
+    Réduit l'empreinte mémoire en convertissant :
+      float64 → float32
+      int64   → int32
+    Retourne une copie sans modifier le DataFrame original.
     """
-    before = df.memory_usage(deep=True).sum() / 1024
-    for col in df.columns:
-        if df[col].dtype == np.float64:
-            df[col] = df[col].astype(np.float32)
-        elif df[col].dtype == np.int64:
-            df[col] = df[col].astype(np.int32)
-    after = df.memory_usage(deep=True).sum() / 1024
-    saved_pct = (before - after) / before * 100 if before > 0 else 0
-    print(f"✅ Memory: {before:.2f} KB → {after:.2f} KB "
-          f"(saved {saved_pct:.1f}%)")
+    df_opt = df.copy()
+    for col in df_opt.select_dtypes(include=[np.float64]).columns:
+        df_opt[col] = df_opt[col].astype(np.float32)
+    for col in df_opt.select_dtypes(include=[np.int64]).columns:
+        df_opt[col] = df_opt[col].astype(np.int32)
+    return df_opt
+
+
+def handle_missing_values(df: pd.DataFrame) -> pd.DataFrame:
+    """
+    Impute les valeurs manquantes :
+      - Colonnes numériques   → médiane
+      - Colonnes catégorielles → mode
+    """
+    df = df.copy()
+    num_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    cat_cols = df.select_dtypes(include=["object", "category"]).columns.tolist()
+
+    if num_cols:
+        imp = SimpleImputer(strategy="median")
+        df[num_cols] = imp.fit_transform(df[num_cols])
+    if cat_cols:
+        imp = SimpleImputer(strategy="most_frequent")
+        df[cat_cols] = imp.fit_transform(df[cat_cols])
     return df
 
 
-def remove_outliers_iqr(df: pd.DataFrame, columns: list) -> pd.DataFrame:
-    """Remove outliers using the IQR method for specified columns."""
-    original_len = len(df)
-    for col in columns:
+def encode_categoricals(df: pd.DataFrame):
+    """
+    Encode les colonnes catégorielles avec LabelEncoder.
+    Retourne (df_encodé, dict_encoders).
+    """
+    df = df.copy()
+    encoders = {}
+    for col in df.select_dtypes(include=["object", "category"]).columns:
+        le = LabelEncoder()
+        df[col] = le.fit_transform(df[col].astype(str))
+        encoders[col] = le
+    return df, encoders
+
+
+def handle_outliers(df: pd.DataFrame, exclude_cols=None) -> pd.DataFrame:
+    """
+    Plafonne les outliers par la méthode IQR (Winsorizing 1.5×IQR)
+    sur toutes les colonnes numériques sauf celles exclues.
+    """
+    df = df.copy()
+    if exclude_cols is None:
+        exclude_cols = [TARGET_COL]
+    num_cols = [c for c in df.select_dtypes(include=[np.number]).columns
+                if c not in exclude_cols]
+    for col in num_cols:
         Q1 = df[col].quantile(0.25)
         Q3 = df[col].quantile(0.75)
         IQR = Q3 - Q1
-        df = df[
-            (df[col] >= Q1 - 1.5 * IQR) &
-            (df[col] <= Q3 + 1.5 * IQR)
-        ]
-    print(f"✅ Outliers removed: {original_len - len(df)} rows dropped.")
-    return df.reset_index(drop=True)
+        df[col] = df[col].clip(lower=Q1 - 1.5 * IQR, upper=Q3 + 1.5 * IQR)
+    return df
 
 
-def handle_imbalance(X: pd.DataFrame, y: pd.Series):
+def apply_smote(X: np.ndarray, y: np.ndarray, random_state: int = 42):
     """
-    Apply SMOTE oversampling to handle class imbalance.
-    Applied ONLY on training data to prevent data leakage.
+    Applique SMOTE pour rééquilibrer les classes.
+    Fallback sur class_weight='balanced' si imblearn n'est pas installé.
     """
-    print(f"Before SMOTE → {dict(pd.Series(y).value_counts())}")
-    smote = SMOTE(random_state=42)
-    X_res, y_res = smote.fit_resample(X, y)
-    print(f"After  SMOTE → {dict(pd.Series(y_res).value_counts())}")
-    return X_res, y_res
+    try:
+        from imblearn.over_sampling import SMOTE
+        sm = SMOTE(random_state=random_state)
+        return sm.fit_resample(X, y)
+    except ImportError:
+        print("⚠  imblearn non disponible — SMOTE ignoré (utilisez class_weight='balanced')")
+        return X, y
 
 
-def preprocess(df: pd.DataFrame,
-               target_col: str = TARGET_COL,
-               test_size: float = 0.2,
-               apply_smote: bool = True):
+def preprocess_pipeline(path=None, use_smote: bool = True):
     """
-    Full preprocessing pipeline:
-      1. Handle missing values
-      2. Encode categorical features
-      3. Optimize memory
-      4. Split features / target
-      5. Train / test split (stratified)
-      6. Scale features (StandardScaler)
-      7. Handle class imbalance (SMOTE on train only)
+    Pipeline complet :
+    1. Chargement (+ remplacement valeurs sentinelles)
+    2. Imputation des valeurs manquantes
+    3. Encodage des variables catégorielles
+    4. Gestion des outliers (IQR)
+    5. Optimisation mémoire
+    6. Séparation X / y
+    7. SMOTE (optionnel)
 
-    Returns: X_train, X_test, y_train, y_test, scaler
+    Retourne : X, y, feature_names, encoders
     """
-    df = handle_missing_values(df.copy())
-    df = encode_categoricals(df)
+    df = load_data(path)
+    df = handle_missing_values(df)
+    df, encoders = encode_categoricals(df)
+    df = handle_outliers(df)
     df = optimize_memory(df)
 
-    # Detect target column (flexible naming)
-    if target_col not in df.columns:
-        # Try common alternative names
-        for candidate in ["survival_status", "survival", "event",
-                          "Status", "status", "label", "target"]:
-            if candidate in df.columns:
-                target_col = candidate
-                break
-        else:
-            target_col = df.columns[-1]
-            print(f"⚠️  Target not found, using last column: {target_col}")
+    feature_names = [c for c in df.columns if c != TARGET_COL]
+    X = df[feature_names].values
+    y = df[TARGET_COL].values.astype(int)
 
-    X = df.drop(columns=[target_col])
-    y = df[target_col]
+    if use_smote:
+        X, y = apply_smote(X, y)
 
-    X_train, X_test, y_train, y_test = train_test_split(
-        X, y, test_size=test_size, random_state=42, stratify=y
-    )
-
-    scaler = StandardScaler()
-    X_train_sc = pd.DataFrame(
-        scaler.fit_transform(X_train), columns=X.columns
-    )
-    X_test_sc = pd.DataFrame(
-        scaler.transform(X_test), columns=X.columns
-    )
-
-    if apply_smote:
-        X_train_sc, y_train = handle_imbalance(X_train_sc, y_train)
-        y_train = pd.Series(y_train).reset_index(drop=True)
-
-    os.makedirs("models", exist_ok=True)
-    joblib.dump(scaler, "models/scaler.pkl")
-    joblib.dump(list(X.columns), "models/feature_names.pkl")
-    joblib.dump(target_col, "models/target_col.pkl")
-    print("✅ Scaler and feature names saved.")
-
-    return X_train_sc, X_test_sc, y_train, y_test, scaler
+    return X, y, feature_names, encoders
